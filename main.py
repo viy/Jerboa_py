@@ -2,11 +2,23 @@ from __future__ import annotations
 from pathlib import Path
 from dataclasses import dataclass
 import tempfile
+import os
+import warnings
+
+# Suppress TensorFlow and TFLM verbose logging
+os.environ['TF_CPP_MIN_LOG_LEVEL'] = '3'
+os.environ['GLOG_minloglevel'] = '3'
+warnings.filterwarnings('ignore', category=Warning)
 
 from absl import app
 from absl import flags
+from absl import logging as absl_logging
 
 import tensorflow as tf
+
+# Suppress absl logging and TensorFlow logging
+absl_logging.set_verbosity(absl_logging.ERROR)
+tf.get_logger().setLevel('ERROR')
 from tensorflow.python.platform import resource_loader
 from tflite_micro.python.tflite_micro.signal.ops import window_op
 from tflite_micro.python.tflite_micro.signal.ops import fft_ops
@@ -31,8 +43,12 @@ _OUTPUT_TYPE = flags.DEFINE_enum(
 
 
 def _debug_print(*args):
-  if _ENABLE_DEBUG.value != 'off':
-    print(*args)
+  try:
+    if _ENABLE_DEBUG.value != 'off':
+      print(*args)
+  except:
+    # Flags not parsed yet, skip debug printing
+    pass
 
 
 class _GenerateFeature(tf.Module):
@@ -62,8 +78,12 @@ class _GenerateFeature(tf.Module):
     # Graph execution does not handle global variables.  Instead, capture the
     # global variable(s) within a closure (_debug_print_internal).
     def _debug_print_internal(*args):
-      if _ENABLE_DEBUG.value != 'off' and tf.executing_eagerly():
-        print(*args)
+      try:
+        if _ENABLE_DEBUG.value != 'off' and tf.executing_eagerly():
+          print(*args)
+      except:
+        # Flags not parsed yet, skip debug printing
+        pass
 
     _debug_print('*** generate_feature_for_frame ***')
     params = self._params
@@ -350,13 +370,26 @@ class AudioPreprocessor:
 
   def _get_model(self):
     if self._model is None:
+      import sys
+      sys.stderr.write('[DEBUG main.py] _get_model: Getting concrete function...\n')
+      sys.stderr.flush()
       cf = self._get_concrete_function()
+      sys.stderr.write('[DEBUG main.py] _get_model: Creating TFLite converter...\n')
+      sys.stderr.flush()
       converter = tf.lite.TFLiteConverter.from_concrete_functions(
           [cf], self._get_feature_generator())
       converter.allow_custom_ops = True
+      sys.stderr.write('[DEBUG main.py] _get_model: Converting model (this may take a while)...\n')
+      sys.stderr.flush()
       self._model = converter.convert()
-      if _ENABLE_DEBUG.value != 'off':
-        tf.lite.experimental.Analyzer.analyze(model_content=self._model)
+      sys.stderr.write('[DEBUG main.py] _get_model: Model converted successfully!\n')
+      sys.stderr.flush()
+      try:
+        if _ENABLE_DEBUG.value != 'off':
+          tf.lite.experimental.Analyzer.analyze(model_content=self._model)
+      except:
+        # Flags not parsed yet, skip analyzer
+        pass
     return self._model
 
   def load_samples(self, filename: Path, use_rounding: bool = False):
@@ -515,9 +548,13 @@ def _main(_):
   params = FeatureParams(use_float_output=use_float_output)
   pp = AudioPreprocessor(params=params, detail=fname)
 
-  if _ENABLE_DEBUG.value != 'off':
-    pp.load_samples(audio_30ms_path)
-    _ = pp.generate_feature(pp.samples)
+  try:
+    if _ENABLE_DEBUG.value != 'off':
+      pp.load_samples(audio_30ms_path)
+      _ = pp.generate_feature(pp.samples)
+  except:
+    # Flags not parsed yet, skip debug operations
+    pass
 
   output_file_path: Path = pp.generate_tflite_file()
   print('\nOutput file:', str(output_file_path), '\n')

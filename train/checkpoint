@@ -1,3 +1,2 @@
-model_checkpoint_path: "tiny_embedding_conv.ckpt-2000"
+model_checkpoint_path: "tiny_embedding_conv.ckpt-1000"
 all_model_checkpoint_paths: "tiny_embedding_conv.ckpt-1000"
-all_model_checkpoint_paths: "tiny_embedding_conv.ckpt-2000"

@@ -22,8 +22,6 @@ import random
 import re
 import sys
 import tarfile
-import socket
-import json
 
 import numpy as np
 import urllib
@@ -44,6 +42,42 @@ try:
 except ImportError:
   frontend_op = None
 
+# Import audio preprocessor for local spectrogram generation
+# Import is deferred to avoid circular dependencies
+from pathlib import Path
+audio_preprocessor_module = None
+AUDIO_PREPROCESSOR_AVAILABLE = False
+
+def _lazy_import_audio_preprocessor():
+  """Lazily import audio preprocessor to avoid circular imports"""
+  global audio_preprocessor_module, AUDIO_PREPROCESSOR_AVAILABLE
+  if audio_preprocessor_module is not None:
+    return audio_preprocessor_module
+
+  try:
+    # Add parent directory to path to import main.py
+    parent_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    if parent_dir not in sys.path:
+      sys.path.insert(0, parent_dir)
+
+    # Import main module
+    import importlib.util
+    main_path = os.path.join(parent_dir, "main.py")
+    spec = importlib.util.spec_from_file_location("main_audio_preprocessor", main_path)
+    audio_preprocessor_module = importlib.util.module_from_spec(spec)
+    sys.modules['main_audio_preprocessor'] = audio_preprocessor_module
+    spec.loader.exec_module(audio_preprocessor_module)
+
+    AUDIO_PREPROCESSOR_AVAILABLE = True
+    return audio_preprocessor_module
+  except Exception as e:
+    tf.compat.v1.logging.error(
+        f'Could not import AudioPreprocessor from main.py: {str(e)}')
+    import traceback
+    traceback.print_exc()
+    AUDIO_PREPROCESSOR_AVAILABLE = False
+    return None
+
 MAX_NUM_WAVS_PER_CLASS = 2**27 - 1  # ~134M
 SILENCE_LABEL = '_silence_'
 SILENCE_INDEX = 0
@@ -52,9 +86,202 @@ UNKNOWN_WORD_INDEX = 1
 BACKGROUND_NOISE_DIR_NAME = '_background_noise_'
 RANDOM_SEED = 59185
 
+_FEATURES_SHAPE = (49, 40)
 
-HOST = "127.0.0.1"
-PORT = 5000
+# Cache for AudioPreprocessor instance to avoid recreating GPU devices
+_AUDIO_PREPROCESSOR_CACHE = None
+
+# Cache for audio loading session to avoid recreating GPU devices
+_AUDIO_LOADER_SESSION_CACHE = None
+_AUDIO_LOADER_GRAPH_CACHE = None
+_AUDIO_LOADER_OPS_CACHE = None
+
+
+def _get_or_create_audio_loader():
+  """
+  Get or create a cached TensorFlow session for audio loading.
+
+  This caches the TensorFlow session and graph to avoid recreating GPU devices
+  for each audio file load, which significantly improves performance.
+
+  Returns:
+      Tuple of (session, file_placeholder, samples_op, sample_rate_op)
+  """
+  global _AUDIO_LOADER_SESSION_CACHE, _AUDIO_LOADER_GRAPH_CACHE, _AUDIO_LOADER_OPS_CACHE
+
+  if _AUDIO_LOADER_SESSION_CACHE is None:
+    _AUDIO_LOADER_GRAPH_CACHE = tf.Graph()
+    with _AUDIO_LOADER_GRAPH_CACHE.as_default():
+      file_placeholder = tf.compat.v1.placeholder(tf.string, [])
+      file_data = tf.io.read_file(file_placeholder)
+      samples_decoded, sample_rate_decoded = tf.audio.decode_wav(file_data, desired_channels=1)
+      _AUDIO_LOADER_OPS_CACHE = (file_placeholder, samples_decoded, sample_rate_decoded)
+
+    _AUDIO_LOADER_SESSION_CACHE = tf.compat.v1.Session(graph=_AUDIO_LOADER_GRAPH_CACHE)
+
+  return (_AUDIO_LOADER_SESSION_CACHE,
+          _AUDIO_LOADER_OPS_CACHE[0],
+          _AUDIO_LOADER_OPS_CACHE[1],
+          _AUDIO_LOADER_OPS_CACHE[2])
+
+
+def _get_or_create_audio_preprocessor():
+  """
+  Get or create a cached AudioPreprocessor instance.
+
+  This caches the AudioPreprocessor to avoid recreating GPU devices
+  and TFLM interpreter for each audio chunk, which significantly
+  improves performance during spectrogram generation.
+
+  Returns:
+      AudioPreprocessor instance
+  """
+  global _AUDIO_PREPROCESSOR_CACHE
+
+  if _AUDIO_PREPROCESSOR_CACHE is None:
+    audio_preprocessor_module = _lazy_import_audio_preprocessor()
+    if audio_preprocessor_module is None:
+      raise RuntimeError(
+          "AudioPreprocessor from main.py is not available. "
+          "Make sure main.py is in the parent directory and tflite_micro is properly installed.")
+
+    # Create AudioPreprocessor instance with int8 output to match training
+    feature_params = audio_preprocessor_module.FeatureParams(use_float_output=False)
+    _AUDIO_PREPROCESSOR_CACHE = audio_preprocessor_module.AudioPreprocessor(feature_params)
+
+  return _AUDIO_PREPROCESSOR_CACHE
+
+
+# Global counter for tracking processed files
+_PROCESSED_FILES_COUNT = 0
+_LAST_LOG_TIME = 0
+_LOG_INTERVAL = 2.0  # Log every 2 seconds
+_TOTAL_FILES_TO_PROCESS = 0  # Will be set based on training configuration
+
+def generate_features_locally(sample_path, time_shift_padding, time_shift_offset, desired_samples):
+  """
+  Generate audio features locally using AudioPreprocessor from main.py
+
+  Args:
+      sample_path: Path to the audio WAV file
+      time_shift_padding: Padding configuration for time shifting
+      time_shift_offset: Offset for time shifting
+      desired_samples: Number of desired audio samples
+
+  Returns:
+      np.ndarray: Flattened feature array with shape (1960,) = 49 * 40
+  """
+  global _PROCESSED_FILES_COUNT, _LAST_LOG_TIME
+  import time
+
+  # Get cached AudioPreprocessor instance to avoid recreating GPU devices
+  audio_pp = _get_or_create_audio_preprocessor()
+
+  # Get feature params from cached preprocessor
+  feature_params = audio_pp.params
+
+  # Log file processing progress
+  _PROCESSED_FILES_COUNT += 1
+  current_time = time.time()
+  should_log = current_time - _LAST_LOG_TIME >= _LOG_INTERVAL
+  if should_log:
+    filename = os.path.basename(str(sample_path))
+    tf.compat.v1.logging.info(
+        f'Processing audio file #{_PROCESSED_FILES_COUNT}: {filename}')
+    _LAST_LOG_TIME = current_time
+
+  # Load audio sample using cached session to avoid recreating GPU devices
+  load_sess, file_placeholder, samples_op, sample_rate_op = _get_or_create_audio_loader()
+  samples_float, sample_rate_val = load_sess.run(
+      [samples_op, sample_rate_op],
+      feed_dict={file_placeholder: str(sample_path)})
+
+  # Convert to INT16 format expected by AudioPreprocessor
+  max_value = np.iinfo(np.int16).max
+  min_value = np.iinfo(np.int16).min
+  samples_int16 = (samples_float * (-min_value)).astype(np.int16)
+  samples_int16 = samples_int16.flatten()  # Flatten to 1D array
+
+  # Prepare feature array  if feature_params.use_float_output:
+  dtype = np.float32
+
+  features = np.zeros(_FEATURES_SHAPE, dtype=dtype)
+
+  # Calculate window parameters
+  window_size = int(feature_params.window_size_ms *
+                    feature_params.sample_rate / 1000)
+  window_stride = int(feature_params.window_stride_ms *
+                      feature_params.sample_rate / 1000)
+
+  # Apply time shifting using numpy
+  # Reshape for padding
+  samples_reshaped = samples_int16.reshape((len(samples_int16), 1))
+
+  # Apply padding
+  samples_padded = np.pad(samples_reshaped, time_shift_padding, mode='constant')
+
+  # Apply slicing
+  time_shift_start = time_shift_offset[0]
+  samples_np = samples_padded[time_shift_start:time_shift_start + desired_samples, 0]
+
+  # Generate features frame by frame using TFLM interpreter directly
+  # Initialize TFLM interpreter
+  if audio_pp._tflm_interpreter is None:
+    tf.compat.v1.logging.info('[INFO] Creating TFLM interpreter (first time only)...')
+    model = audio_pp._get_model()
+    from tflite_micro.python.tflite_micro import runtime
+    audio_pp._tflm_interpreter = runtime.Interpreter.from_bytes(model)
+    tf.compat.v1.logging.info('[INFO] TFLM interpreter created successfully')
+
+  # Reset audio preprocessor noise estimates
+  audio_pp.reset_tflm()
+
+  start_index = 0
+  frame_number = 0
+  end_index = start_index + window_size
+
+  total_frames = (len(samples_np) - window_size) // window_stride + 1
+  import sys
+  if should_log:
+    if _TOTAL_FILES_TO_PROCESS > 0:
+      remaining = _TOTAL_FILES_TO_PROCESS - _PROCESSED_FILES_COUNT
+      progress_pct = (_PROCESSED_FILES_COUNT / _TOTAL_FILES_TO_PROCESS) * 100
+      sys.stderr.write(f'[Progress] Processing {total_frames} frames for audio file #{_PROCESSED_FILES_COUNT}/{_TOTAL_FILES_TO_PROCESS} ({progress_pct:.1f}%, {remaining} remaining)\n')
+    else:
+      sys.stderr.write(f'[Progress] Processing {total_frames} frames for audio file #{_PROCESSED_FILES_COUNT}...\n')
+
+  tf.compat.v1.logging.info(f'[DEBUG] About to enter while loop: end_index={end_index}, len(samples_np)={len(samples_np)}, total_frames={total_frames}')
+
+  while end_index <= len(samples_np):
+    # Extract frame as INT16 (the model expects INT16 input)
+    frame = samples_np[start_index:end_index].astype(np.int16)
+    frame_reshaped = frame.reshape(1, -1)
+
+    # Use TFLM interpreter directly with numpy array
+    audio_pp._tflm_interpreter.set_input(frame_reshaped, 0)
+    audio_pp._tflm_interpreter.invoke()
+    result = audio_pp._tflm_interpreter.get_output(0)
+
+    # Result is already a numpy array
+    features[frame_number] = result.flatten()
+
+    start_index += window_stride
+    end_index += window_stride
+    frame_number += 1
+
+  tf.compat.v1.logging.info(f'[DEBUG] Exited while loop: frame_number={frame_number}, expected={total_frames}')
+
+  # Log feature statistics if this file should be logged
+  flattened_features = features.flatten()
+  filename = os.path.basename(str(sample_path))
+  tf.compat.v1.logging.info(
+        f'  Generated features for {filename}: '
+        f'shape={features.shape}, dtype={features.dtype}, '
+        f'min={np.min(flattened_features)}, max={np.max(flattened_features)}, '
+        f'mean={np.mean(flattened_features):.2f}, std={np.std(flattened_features):.2f}')
+
+  return flattened_features
+
 
 def prepare_words_list(wanted_words):
   """Prepends common tokens to the custom word list.
@@ -216,34 +443,42 @@ class AudioProcessor(object):
       data_url: Web location of the tar file containing the data set.
       dest_directory: File path to extract data to.
     """
+    # Download disabled - using local dataset only
     if not data_url:
       return
-    if not gfile.Exists(dest_directory):
-      os.makedirs(dest_directory)
-    filename = data_url.split('/')[-1]
-    filepath = os.path.join(dest_directory, filename)
-    if not gfile.Exists(filepath):
 
-      def _progress(count, block_size, total_size):
-        sys.stdout.write(
-            '\r>> Downloading %s %.1f%%' %
-            (filename, float(count * block_size) / float(total_size) * 100.0))
-        sys.stdout.flush()
+    # Skip download even if URL is provided
+    tf.compat.v1.logging.info(
+        'Skipping download - using local dataset in {0}'.format(dest_directory))
+    return
 
-      try:
-        filepath, _ = urllib.request.urlretrieve(data_url, filepath, _progress)
-      except:
-        tf.compat.v1.logging.error(
-            'Failed to download URL: {0} to folder: {1}. Please make sure you '
-            'have enough free space and an internet connection'.format(
-                data_url, filepath))
-        raise
-      print()
-      statinfo = os.stat(filepath)
-      tf.compat.v1.logging.info(
-          'Successfully downloaded {0} ({1} bytes)'.format(
-              filename, statinfo.st_size))
-      tarfile.open(filepath, 'r:gz').extractall(dest_directory)
+    # Original download code commented out
+    # if not gfile.Exists(dest_directory):
+    #   os.makedirs(dest_directory)
+    # filename = data_url.split('/')[-1]
+    # filepath = os.path.join(dest_directory, filename)
+    # if not gfile.Exists(filepath):
+    #
+    #   def _progress(count, block_size, total_size):
+    #     sys.stdout.write(
+    #         '\r>> Downloading %s %.1f%%' %
+    #         (filename, float(count * block_size) / float(total_size) * 100.0))
+    #     sys.stdout.flush()
+    #
+    #   try:
+    #     filepath, _ = urllib.request.urlretrieve(data_url, filepath, _progress)
+    #   except:
+    #     tf.compat.v1.logging.error(
+    #         'Failed to download URL: {0} to folder: {1}. Please make sure you '
+    #         'have enough free space and an internet connection'.format(
+    #             data_url, filepath))
+    #     raise
+    #   print()
+    #   statinfo = os.stat(filepath)
+    #   tf.compat.v1.logging.info(
+    #       'Successfully downloaded {0} ({1} bytes)'.format(
+    #           filename, statinfo.st_size))
+    #   tarfile.open(filepath, 'r:gz').extractall(dest_directory)
 
   def prepare_data_index(self, silence_percentage, unknown_percentage,
                          wanted_words, validation_percentage,
@@ -551,14 +786,18 @@ class AudioProcessor(object):
     pick_deterministically = (mode != 'training')
     # Use the processing graph we created earlier to repeatedly to generate the
     # final output sample data we'll use in training.
+    import os
+    pid = os.getpid()
+    tf.compat.v1.logging.info('[get_data] Starting to process %d samples (offset=%d) [PID=%d]', sample_count, offset, pid)
     for i in range(offset, offset + sample_count):
+      tf.compat.v1.logging.info('[get_data] Processing sample %d/%d [PID=%d]', i - offset + 1, sample_count, pid)
       # Pick which audio sample to use.
       if how_many == -1 or pick_deterministically:
         sample_index = i
       else:
         sample_index = np.random.randint(len(candidates))
-      if sample is None:
-        sample = candidates[sample_index]
+      sample = candidates[sample_index]
+      tf.compat.v1.logging.info('[get_data] Selected file: %s', sample['file'])
       # If we're time shifting, set up the offset for this sample.
       if time_shift > 0:
         time_shift_amount = np.random.randint(-time_shift, time_shift)
@@ -605,29 +844,22 @@ class AudioProcessor(object):
         input_dict[self.foreground_volume_placeholder_] = 0.0
       else:
         input_dict[self.foreground_volume_placeholder_] = 1.0
-      # Run the graph to produce the output audio.
+      # Generate features locally using AudioPreprocessor
+      try:
+        data_array = generate_features_locally(
+            sample['file'],
+            time_shift_padding,
+            time_shift_offset,
+            desired_samples)
+      except Exception as e:
+        tf.compat.v1.logging.error(
+            f'Failed to generate features for {sample["file"]}: {str(e)}')
+        raise
 
-      with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-          s.connect((HOST, PORT))
-          params = {"time_shift_padding": time_shift_padding,
-                    "time_shift_offset": time_shift_offset,
-                    "filename": f"../{sample['file']}",
-                    "desired_samples": desired_samples}
-          s.sendall(json.dumps(params).encode())
-          server_resp = s.recv(8192 * 4).decode()
-          data_array = np.array(json.loads(server_resp), dtype=np.float32)
-      #print(*data_array)
-      #sys.exit()
-      # summary, data_tensor = sess.run(
-      #      [self.merged_summaries_, self.output_], feed_dict=input_dict)
-      # self.summary_writer_.add_summary(summary)
-      # print(data_tensor.flatten())
-      # sys.exit()
-
-      #data[i - offset, :] = data_tensor.flatten()
       data[i - offset, :] = data_array
       label_index = self.word_to_index[sample['label']]
       labels[i - offset] = label_index
+    tf.compat.v1.logging.info('[get_data] All %d samples processed successfully! Returning data and labels', sample_count)
     return data, labels
 
   def get_features_for_wav(self, wav_filename, model_settings, sess):

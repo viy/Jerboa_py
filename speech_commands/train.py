@@ -69,6 +69,11 @@ import argparse
 import os.path
 import sys
 
+# Suppress TensorFlow verbose logging
+os.environ['TF_CPP_MIN_LOG_LEVEL'] = '3'
+os.environ['TF_ENABLE_ONEDNN_OPTS'] = '0'
+os.environ['GLOG_minloglevel'] = '3'
+
 import numpy as np
 import tensorflow as tf
 
@@ -205,6 +210,25 @@ def main(_):
 
   tf.compat.v1.logging.info('Training from step: %d ', start_step)
 
+  # Log training configuration
+  tf.compat.v1.logging.info('=' * 60)
+  tf.compat.v1.logging.info('TRAINING CONFIGURATION:')
+  tf.compat.v1.logging.info('=' * 60)
+  tf.compat.v1.logging.info('Model: %s', FLAGS.model_architecture)
+  tf.compat.v1.logging.info('Batch size: %d', FLAGS.batch_size)
+  tf.compat.v1.logging.info('Total training steps: %d', np.sum(training_steps_list))
+  tf.compat.v1.logging.info('')
+  tf.compat.v1.logging.info('Learning Rate Schedule:')
+  cumulative_steps = 0
+  for i in range(len(training_steps_list)):
+    start_range = cumulative_steps + 1
+    cumulative_steps += training_steps_list[i]
+    tf.compat.v1.logging.info('  Steps %d-%d: LR = %.6f (%d steps)',
+                              start_range, cumulative_steps,
+                              learning_rates_list[i], training_steps_list[i])
+  tf.compat.v1.logging.info('=' * 60)
+  tf.compat.v1.logging.info('')
+
   # Save graph.pbtxt.
   tf.io.write_graph(sess.graph_def, FLAGS.train_dir,
                     FLAGS.model_architecture + '.pbtxt')
@@ -218,18 +242,61 @@ def main(_):
   # Training loop.
   training_steps_max = np.sum(training_steps_list)
   tf.compat.v1.logging.debug('!!!!! Steps #%d:' % (start_step - training_steps_max))
+
+  # Set total files to process for progress tracking (includes validation)
+  validation_set_size = audio_processor.set_size('validation')
+  num_eval_runs = (training_steps_max // FLAGS.eval_step_interval) + 1  # +1 for final eval
+  validation_files = num_eval_runs * validation_set_size
+
+  input_data._TOTAL_FILES_TO_PROCESS = training_steps_max * FLAGS.batch_size + validation_files
+  tf.compat.v1.logging.info(f'Total files to process: {input_data._TOTAL_FILES_TO_PROCESS} '
+                            f'({training_steps_max} training steps × {FLAGS.batch_size} batch size + '
+                            f'{validation_files} validation files)')
+
+  # Calculate epoch information
+  training_set_size = audio_processor.set_size('training')
+  steps_per_epoch = max(1, training_set_size // FLAGS.batch_size)
+  total_epochs = max(1, training_steps_max // steps_per_epoch)
+
+  tf.compat.v1.logging.info(f'Training dataset size: {training_set_size} samples')
+  tf.compat.v1.logging.info(f'Steps per epoch: {steps_per_epoch} (batch_size={FLAGS.batch_size})')
+  tf.compat.v1.logging.info(f'Total epochs: ~{total_epochs}')
+  tf.compat.v1.logging.info('=' * 60)
+
+  current_lr = None
+
+  tf.compat.v1.logging.info('')
+  tf.compat.v1.logging.info('*' * 60)
+  tf.compat.v1.logging.info('STARTING TRAINING LOOP')
+  tf.compat.v1.logging.info('*' * 60)
+  tf.compat.v1.logging.info('Will run %d training steps (from %d to %d)', training_steps_max, start_step, training_steps_max)
+  tf.compat.v1.logging.info('')
+
   for training_step in range(start_step, training_steps_max + 1):
+    tf.compat.v1.logging.info('[LOOP] Entering training step %d/%d', training_step, training_steps_max)
+
     # Figure out what the current learning rate is.
     training_steps_sum = 0
     for i in range(len(training_steps_list)):
       training_steps_sum += training_steps_list[i]
       if training_step <= training_steps_sum:
         learning_rate_value = learning_rates_list[i]
+        # Log when learning rate changes
+        if current_lr != learning_rate_value:
+          tf.compat.v1.logging.info('>>> Learning rate changed to %.6f at step %d',
+                                    learning_rate_value, training_step)
+          current_lr = learning_rate_value
         break
+
+    tf.compat.v1.logging.info('[LOOP] About to load training data for step %d (batch_size=%d)',
+                              training_step, FLAGS.batch_size)
+
     # Pull the audio samples we'll use for training.
     train_fingerprints, train_ground_truth = audio_processor.get_data(
         FLAGS.batch_size, 0, model_settings, FLAGS.background_frequency,
         FLAGS.background_volume, time_shift_samples, 'training', sess)
+
+    tf.compat.v1.logging.info('[LOOP] Training data loaded for step %d, running training...', training_step)
     # Run the graph with this batch of training data.
     train_summary, train_accuracy, cross_entropy_value, _, _ = sess.run(
         [
@@ -245,17 +312,29 @@ def main(_):
             learning_rate_input: learning_rate_value,
             dropout_rate: 0.5
         })
+    tf.compat.v1.logging.info('[LOOP] Training completed for step %d! Acc=%.1f%%, Loss=%.4f',
+                              training_step, train_accuracy * 100, cross_entropy_value)
     train_writer.add_summary(train_summary, training_step)
-    tf.compat.v1.logging.debug(
-        'Step #%d: rate %f, accuracy %.1f%%, cross entropy %f' %
-        (training_step, learning_rate_value, train_accuracy * 100,
-         cross_entropy_value))
+
+    # Calculate current epoch
+    current_epoch = (training_step // steps_per_epoch) + 1
+    step_in_epoch = (training_step % steps_per_epoch) if steps_per_epoch > 1 else training_step
+
+    # Always show training progress (not just at eval intervals)
+    tf.compat.v1.logging.info(
+        'Epoch %d/%d | Step %d/%d (global #%d) | LR=%.6f | Train Acc=%.1f%% | Loss=%.4f' %
+        (current_epoch, total_epochs, step_in_epoch, steps_per_epoch, training_step,
+         learning_rate_value, train_accuracy * 100, cross_entropy_value))
+
     is_last_step = (training_step == training_steps_max)
     if (training_step % FLAGS.eval_step_interval) == 0 or is_last_step:
-      tf.compat.v1.logging.info(
-          'Step #%d: rate %f, accuracy %.1f%%, cross entropy %f' %
-          (training_step, learning_rate_value, train_accuracy * 100,
-           cross_entropy_value))
+      tf.compat.v1.logging.info('')
+      tf.compat.v1.logging.info('=' * 70)
+      tf.compat.v1.logging.info('EPOCH %d/%d  |  Step %d/%d  |  Global Step #%d',
+                                current_epoch, total_epochs, step_in_epoch, steps_per_epoch, training_step)
+      tf.compat.v1.logging.info('=' * 70)
+      tf.compat.v1.logging.info('Training   - LR: %.6f | Accuracy: %.2f%% | Loss: %.4f',
+                                learning_rate_value, train_accuracy * 100, cross_entropy_value)
       set_size = audio_processor.set_size('validation')
       total_accuracy = 0
       total_conf_matrix = None
@@ -279,9 +358,13 @@ def main(_):
           total_conf_matrix = conf_matrix
         else:
           total_conf_matrix += conf_matrix
-      tf.compat.v1.logging.info('Confusion Matrix:\n %s' % (total_conf_matrix))
-      tf.compat.v1.logging.info('Step %d: Validation accuracy = %.1f%% (N=%d)' %
-                                (training_step, total_accuracy * 100, set_size))
+      tf.compat.v1.logging.info('Validation - Accuracy: %.2f%% (N=%d samples)',
+                                total_accuracy * 100, set_size)
+      tf.compat.v1.logging.info('-' * 70)
+      tf.compat.v1.logging.info('Confusion Matrix:')
+      tf.compat.v1.logging.info('%s', total_conf_matrix)
+      tf.compat.v1.logging.info('=' * 70)
+      tf.compat.v1.logging.info('')
 
     # Save the model checkpoint periodically.
     if (training_step % FLAGS.save_step_interval == 0 or
